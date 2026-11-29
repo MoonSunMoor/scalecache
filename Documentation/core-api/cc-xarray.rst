@@ -534,5 +534,13 @@ separate from tree references.  In addition:
   * If it only changes marks and 5.4 had no CC version, check it and
     record the result.  Fix it only if a problem is reproduced.
 
+* Ordinary XArray operations can read a CC tree, since the node layouts
+  match, and some 7.2.8 paths still load or walk ``i_pages`` with them.
+  They do not know ``CC_XA_PENDING_ENTRY``: a load or walk that meets a
+  store of an order above zero returns it as an entry.  A path that does
+  more with what it found than test it for ``NULL`` or a value needs a CC
+  branch once large folios are on, as ``filemap_range_has_writeback()``
+  has.  The loads of ``page_cache_ra_unbounded()`` and
+  ``readahead_expand()`` only stop at it, as at a folio that is present.
 * Keep large folios and DAX disabled for CC mappings until the
   multi-index requirements in "Order and split interfaces" are met.

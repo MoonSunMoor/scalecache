@@ -307,6 +307,82 @@ static void store_meets_insert(void)
 	}
 }
 
+/*
+ * filemap_range_has_writeback() walks the range with ordinary XArray
+ * operations, and the struct layouts let them read a ccXArray.  Run such a
+ * walk and a cc walk of the range before each slot write of a store.
+ */
+static unsigned long plain_odd, cc_odd;
+static unsigned long holds(unsigned long base, unsigned long nr, void *entry);
+
+/* Neither NULL, a value nor an entry that the case stored. */
+static bool odd(void *entry)
+{
+	return entry && !xa_is_value(entry) && entry != &big &&
+	       entry != &anchor;
+}
+
+static void walk_both(void)
+{
+	XA_STATE(plain, &tree, BASE);
+	CC_XA_STATE(xas, XA, BASE);
+	void *entry;
+
+	rcu_read_lock();
+	xas_for_each(&plain, entry, BASE + NR - 1) {
+		if (xas_retry(&plain, entry))
+			continue;
+		EXPECT(!odd(entry) || entry == CC_XA_PENDING_ENTRY);
+		plain_odd += odd(entry);
+	}
+	cc_xas_for_each(&xas, entry, BASE + NR - 1) {
+		if (cc_xas_retry(&xas, entry))
+			continue;
+		cc_odd += odd(entry);
+		seen_bigs += entry == &big;
+	}
+	rcu_read_unlock();
+	cc_xas_clear_xa_node(&xas);
+}
+
+/*
+ * While a store of an order above zero takes the sibling slots, its
+ * canonical slot holds the pending entry.  A cc walk treats it as an empty
+ * slot; an ordinary walk returns it, and a caller would take it for a
+ * folio.  Walks of i_pages that may meet a store of a large folio must be
+ * cc walks.
+ */
+static void walk_meets_store(void)
+{
+	unsigned int cas, plain_runs = 0;
+	bool ran = true;
+
+	for (cas = 0; ran; cas++) {
+		char name[64];
+		struct cc_xa_node *node;
+
+		snprintf(name, sizeof(name), "walk-meets-store cas=%u", cas);
+		node = begin(name);
+		plain_odd = cc_odd = seen_bigs = 0;
+		watched_first = (void **)&node->slots[BASE];
+		watched_last = (void **)&node->slots[BASE + NR - 1];
+		countdown = cas;
+		intruder = walk_both;
+		EXPECT(!insert(BASE, ORDER, &big));
+		ran = fired();
+		printf("  ordinary walk: %lu other entries; cc walk: %lu other entries, the entry %lu times\n",
+		       plain_odd, cc_odd, seen_bigs);
+		EXPECT(!cc_odd);
+		/* The store is not done before its last slot write. */
+		EXPECT(!seen_bigs);
+		plain_runs += !!plain_odd;
+		EXPECT(holds(BASE, NR, &big) == NR);
+		end();
+	}
+	/* Before each sibling slot and before the entry replaces it. */
+	EXPECT(plain_runs == NR);
+}
+
 /* "A successful store or delete covers the whole range." */
 static void delete_meets_insert(void)
 {
@@ -2066,6 +2142,7 @@ int main(int argc, char **argv)
 	} cases[] = {
 		{ "alone", alone },
 		{ "store-meets-insert", store_meets_insert },
+		{ "walk-meets-store", walk_meets_store },
 		{ "delete-meets-insert", delete_meets_insert },
 		{ "split-alone", split_alone },
 		{ "split-meets-store", split_meets_store },

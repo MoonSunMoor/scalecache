@@ -797,12 +797,19 @@ static bool mapping_needs_writeback(struct address_space *mapping)
 	return nrpages;
 }
 
+static bool cc_filemap_range_has_writeback(struct address_space *mapping,
+					   loff_t start_byte, loff_t end_byte);
+
 bool filemap_range_has_writeback(struct address_space *mapping,
 				 loff_t start_byte, loff_t end_byte)
 {
 	XA_STATE(xas, &mapping->i_pages, start_byte >> PAGE_SHIFT);
 	pgoff_t max = end_byte >> PAGE_SHIFT;
 	struct folio *folio;
+
+	if (cc_xas_is_ccxarray(&xas))
+		return cc_filemap_range_has_writeback(mapping, start_byte,
+						      end_byte);
 
 	if (end_byte < start_byte)
 		return false;
@@ -821,6 +828,36 @@ bool filemap_range_has_writeback(struct address_space *mapping,
 	return folio != NULL;
 }
 EXPORT_SYMBOL_GPL(filemap_range_has_writeback);
+
+/*
+ * An ordinary walk of a ccXArray returns the pending entry of a store of an
+ * order above zero that is not done yet, and the loop above would take it
+ * for a folio.  A cc walk treats it as an empty slot.
+ */
+static bool cc_filemap_range_has_writeback(struct address_space *mapping,
+					   loff_t start_byte, loff_t end_byte)
+{
+	CC_XA_STATE(xas, CC_XARRAY(&mapping->i_pages), start_byte >> PAGE_SHIFT);
+	pgoff_t max = end_byte >> PAGE_SHIFT;
+	struct folio *folio;
+
+	if (end_byte < start_byte)
+		return false;
+
+	rcu_read_lock();
+	cc_xas_for_each(&xas, folio, max) {
+		if (cc_xas_retry(&xas, folio))
+			continue;
+		if (cc_xa_is_value(folio))
+			continue;
+		if (folio_test_dirty(folio) || folio_test_locked(folio) ||
+				folio_test_writeback(folio))
+			break;
+	}
+	rcu_read_unlock();
+	cc_xas_clear_xa_node(&xas);
+	return folio != NULL;
+}
 
 /**
  * filemap_write_and_wait_range - write out & wait on a file range
