@@ -253,6 +253,10 @@ deletes, and must not add compensation code:
 * A failed store or delete leaves no entry partially stored.  Nodes created
   on the way may remain, as with the ordinary XArray.  This holds for a value
   stored over a range too: the slots that still hold it are emptied again.
+* A lookup never sees a pointer entry whose store fails, as with the ordinary
+  XArray, where the store holds the lock from the conflict scan on.  The
+  7.2.8 callers rely on this: ``filemap_add_folio()`` unlocks a folio that it
+  could not add with ``__folio_clear_locked()``, which wakes nobody.
 * A store records ``-ENOMEM`` only before it has changed a slot, as upstream
   does.  The leaves of an entry of several leaves are created before the
   first slot is written, so the retry after ``cc_xas_nomem()`` finds the
@@ -277,6 +281,14 @@ slots one CAS at a time and provides the guarantees as follows.
   delete clears the sibling slots last to first and the canonical slot at
   the end.  A sibling therefore never refers to a slot that does not hold
   its entry.
+* While a store of a pointer entry takes sibling slots, its canonical slot
+  holds ``CC_XA_PENDING_ENTRY``.  The entry replaces it once every slot is
+  taken; if a slot cannot be taken, the canonical slot gets its old entry
+  back.  ``cc_xas_load()``, ``cc_xas_reload()``, ``cc_xas_next()``,
+  ``cc_xas_prev()``, ``cc_xas_find()`` and ``cc_xas_find_marked()`` treat a
+  pending entry as an empty slot.  ``cc_xas_find_conflict()`` returns it, as
+  an entry in the way, and stores that expect an empty slot or a value fail
+  with ``-EEXIST`` on it.  Only the store that put it there replaces it.
 * A lookup that follows a sibling checks that the sibling is still there
   after it has read the canonical slot.
 * ``cc_xas_store_expected()`` records ``-EEXIST`` when its index lies inside
@@ -292,9 +304,10 @@ slots one CAS at a time and provides the guarantees as follows.
 
 Callers should also know the limits:
 
-* While a store or delete is in progress, a lookup may find the entry at
-  only part of its range, and ``cc_xas_get_order()`` may return a smaller
-  order.
+* While a delete is in progress, a lookup may find the entry at only part
+  of its range, and ``cc_xas_get_order()`` may return a smaller order.  A
+  store of less than a leaf is seen whole or not at all; one of several
+  leaves may be seen in some of its leaves while it publishes them.
 * Shadow values that an order-greater-than-zero store displaced before it
   failed with ``-EEXIST`` are dropped, not restored.
 * ``-EEXIST`` from ``cc_xas_split()``, or an error from the stores that give
@@ -313,8 +326,9 @@ Callers should also know the limits:
   stored in a slot of an inner node, because a cc node stays linked to its
   parent after it is deleted.  It fills every leaf of its range instead, with
   a canonical slot of its own in each leaf.  A store fills the leaves first
-  to last and empties them again if one cannot be taken; a delete follows the
-  same pointer from leaf to leaf.  After a successful store or delete the
+  to last, each behind a pending entry, and empties them again if one cannot
+  be taken.  Once it has all of them, it publishes them first to last.  A
+  delete follows the same pointer from leaf to leaf.  After a successful store or delete the
   state keeps its index and order, as with ``xas_store()``, and its cursor is
   at the first index of the range.
 * Callers see such an entry as one entry all the same.  ``cc_xas_find()``,
@@ -329,8 +343,9 @@ Callers should also know the limits:
   them.  ``cc_xas_set_mark()`` and ``cc_xas_clear_mark()`` change all the
   leaves when the state is at the canonical slot of one of them.  The caller
   must serialise mark updates of one entry, as the page cache does.
-* A reader that does not own the entry may see part of it while it is stored
-  or deleted, and then gets a smaller order or the entry more than once.
+* A reader that does not own the entry may see part of it while it is
+  deleted, or while a store of several leaves publishes them, and then gets a
+  smaller order or the entry more than once.
 
 Where the order interfaces differ from the ordinary XArray
 ---------------------------------------------------------

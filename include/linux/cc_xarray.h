@@ -1289,6 +1289,23 @@ static inline bool cc_xa_is_retry(const void *entry)
 	return unlikely(entry == CC_XA_RETRY_ENTRY);
 }
 
+/*
+ * A store of an entry of several slots puts this entry in the canonical slot
+ * while it takes the sibling slots, and replaces it with its own entry once
+ * it has them all.  If it cannot take one, it gives the slots back and the
+ * canonical slot gets its old entry again.  Lookups and walks treat a pending
+ * entry as an empty slot, so they never see an entry that is not stored in
+ * full, and never one whose store fails.  cc_xas_find_conflict() reports it
+ * as an entry in the way.  Only the store that put it there replaces it.
+ */
+#define CC_XA_PENDING_ENTRY		cc_xa_mk_internal(255)
+
+/* Private */
+static inline bool cc_xa_is_pending(const void *entry)
+{
+	return unlikely(entry == CC_XA_PENDING_ENTRY);
+}
+
 /**
  * cc_xa_is_advanced() - Is the entry only permitted for the advanced API?
  * @entry: Entry to be stored in the XArray.
@@ -1674,6 +1691,16 @@ static inline unsigned int cc_xas_try_split_min_order(unsigned int order)
 
 void cc_xa_garbage_collector(struct cc_xarray *xa);
 
+/* Private: cc_xas_reload() for writers, which see a pending entry. */
+static inline void *__cc_xas_reload(struct cc_xa_state *xas)
+{
+	struct cc_xa_node *node = xas->xa_node;
+
+	if (node)
+		return cc_xa_entry(xas->xa, node, xas->xa_offset);
+	return cc_xa_head(xas->xa);
+}
+
 /**
  * cc_xas_reload() - Refetch an entry from the cc_xarray.
  * @xas: XArray operation state.
@@ -1686,15 +1713,14 @@ void cc_xa_garbage_collector(struct cc_xarray *xa);
  * The caller guarantees that @xas is still valid.  If it may be in an
  * error or restart state, call cc_xas_load() instead.
  *
- * Return: The entry at this location in the cc_xarray.
+ * Return: The entry at this location in the cc_xarray.  A pending entry
+ * reads as %NULL.
  */
 static inline void *cc_xas_reload(struct cc_xa_state *xas)
 {
-	struct cc_xa_node *node = xas->xa_node;
+	void *entry = __cc_xas_reload(xas);
 
-	if (node)
-		return cc_xa_entry(xas->xa, node, xas->xa_offset);
-	return cc_xa_head(xas->xa);
+	return cc_xa_is_pending(entry) ? NULL : entry;
 }
 
 /**
@@ -1868,7 +1894,7 @@ static inline void *cc_xas_next_marked(struct cc_xa_state *xas, unsigned long ma
 	if (offset == CC_XA_CHUNK_SIZE)
 		return cc_xas_find_marked(xas, max, mark);
 	entry = cc_xa_entry(xas->xa, node, offset);
-	if (!entry)
+	if (!entry || cc_xa_is_pending(entry))
 		return cc_xas_find_marked(xas, max, mark);
 	return entry;
 }
@@ -1949,11 +1975,12 @@ void *__cc_xas_prev(struct cc_xa_state *);
  * around to %ULONG_MAX.
  *
  * Return: The entry at the new index.  This may be %NULL or an internal
- * entry.
+ * entry.  A pending entry reads as %NULL.
  */
 static inline void *cc_xas_prev(struct cc_xa_state *xas)
 {
 	struct cc_xa_node *node = xas->xa_node;
+	void *entry;
 
 	if (unlikely(cc_xas_not_node(node) || node->shift ||
 				xas->xa_offset == 0))
@@ -1961,7 +1988,8 @@ static inline void *cc_xas_prev(struct cc_xa_state *xas)
 
 	xas->xa_index--;
 	xas->xa_offset--;
-	return cc_xa_entry(xas->xa, node, xas->xa_offset);
+	entry = cc_xa_entry(xas->xa, node, xas->xa_offset);
+	return cc_xa_is_pending(entry) ? NULL : entry;
 }
 
 /**
@@ -1978,11 +2006,12 @@ static inline void *cc_xas_prev(struct cc_xa_state *xas)
  * around to 0.
  *
  * Return: The entry at the new index.  This may be %NULL or an internal
- * entry.
+ * entry.  A pending entry reads as %NULL.
  */
 static inline void *cc_xas_next(struct cc_xa_state *xas)
 {
 	struct cc_xa_node *node = xas->xa_node;
+	void *entry;
 
 	if (unlikely(cc_xas_not_node(node) || node->shift ||
 				xas->xa_offset == CC_XA_CHUNK_MASK))
@@ -1990,7 +2019,8 @@ static inline void *cc_xas_next(struct cc_xa_state *xas)
 
 	xas->xa_index++;
 	xas->xa_offset++;
-	return cc_xa_entry(xas->xa, node, xas->xa_offset);
+	entry = cc_xa_entry(xas->xa, node, xas->xa_offset);
+	return cc_xa_is_pending(entry) ? NULL : entry;
 }
 
 #endif /* _CC_XARRAY_H */

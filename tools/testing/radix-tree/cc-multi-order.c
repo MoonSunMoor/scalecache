@@ -75,6 +75,8 @@ static int other_err;
 static bool wrong_index;
 static unsigned int failures;
 static unsigned int nr_runs, nr_partial;
+/* How many indices of the range the intruder found the entry at. */
+static unsigned long seen_bigs;
 
 #define EXPECT(expr) do { \
 	if (!(expr)) { \
@@ -182,6 +184,7 @@ static void insert_other(void)
 		bigs += peek(BASE + i) == &big;
 	/* Allowed: a reader may see the entry at only part of its range. */
 	nr_partial += bigs && bigs < NR;
+	seen_bigs = bigs;
 
 	other_err = insert(other_index, 0, &other);
 	for (i = 0; i < NR; i++) {
@@ -195,6 +198,7 @@ static void arm(struct cc_xa_node *node, unsigned int cas, unsigned long at)
 	other_index = BASE + at;
 	other_err = 1;
 	wrong_index = false;
+	seen_bigs = 0;
 	watched_first = (void **)&node->slots[BASE];
 	watched_last = (void **)&node->slots[BASE + NR - 1];
 	countdown = cas;
@@ -272,6 +276,12 @@ static void store_meets_insert(void)
 			printf("  store error %d, insert error %d\n", err,
 			       other_err);
 			EXPECT(err == 0 || err == -EEXIST);
+			/*
+			 * The intruder runs before a slot write of the store,
+			 * so the store is not done: a lookup must not see it,
+			 * whether it succeeds or fails later.
+			 */
+			EXPECT(!seen_bigs);
 			settled(node, !err);
 			end();
 		}
@@ -379,9 +389,14 @@ static void show_split(const char *when, struct cc_xa_node *node)
 
 static void counted(struct cc_xa_node *node)
 {
+	unsigned int i;
+
 	EXPECT(node->count == occupied(node));
 	EXPECT(node->nr_values == value_slots(node));
 	EXPECT(!node->refcnt);
+	/* Every store that took a slot has published or given it back. */
+	for (i = 0; i < CC_XA_CHUNK_SIZE; i++)
+		EXPECT(!cc_xa_is_pending(node->slots[i]));
 }
 
 static void split_alone(void)
@@ -1443,6 +1458,7 @@ static void far_other(void)
 	unsigned long i, bigs = holds(FAR, FAR_NR, &big);
 
 	nr_partial += bigs && bigs < FAR_NR;
+	seen_bigs = bigs;
 	other_err = insert(other_index, 0, &other);
 	for (i = 0; i < FAR_NR; i++) {
 		if (FAR + i != other_index && peek(FAR + i) == &other)
@@ -1482,6 +1498,7 @@ static void far_meets_insert(bool deleting)
 			other_index = FAR + at[a];
 			other_err = 1;
 			wrong_index = false;
+			seen_bigs = 0;
 			countdown = write;
 			watch_all = true;
 			intruder = far_other;
@@ -1495,6 +1512,9 @@ static void far_meets_insert(bool deleting)
 				EXPECT(!err);
 			else
 				EXPECT(err == 0 || err == -EEXIST);
+			/* A store of several leaves that fails is never seen. */
+			if (!deleting && err)
+				EXPECT(!seen_bigs);
 			far_settled(!deleting && !err);
 			if (failures) {
 				printf("  %s write=%u insert=%lu: error %d, insert error %d\n",

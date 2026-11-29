@@ -188,7 +188,7 @@ static void *cc_xas_start(struct cc_xa_state *xas)
 	void *entry;
 
 	if (cc_xas_valid(xas))
-		return cc_xas_reload(xas);
+		return __cc_xas_reload(xas);
 	if (cc_xas_error(xas))
 		return NULL;
 
@@ -234,22 +234,8 @@ static __always_inline void *cc_xas_descend(struct cc_xa_state *xas,
 	return entry;
 }
 
-/**
- * cc_xas_load() - Load an entry from the XArray (advanced).
- * @xas: XArray operation state.
- *
- * Usually walks the @xas to the appropriate state to load the entry
- * stored at xa_index.  However, it will do nothing and return %NULL if
- * @xas is in an error state.  cc_xas_load() will never expand the tree.
- *
- * If the cc_xa_state is set up to operate on a multi-index entry, cc_xas_load()
- * may return %NULL or an internal entry, even if there are entries
- * present within the range specified by @xas.
- *
- * Context: Any context.  The caller should hold the xa_lock or the RCU lock.
- * Return: Usually an entry in the XArray, but see description for exceptions.
- */
-void *cc_xas_load(struct cc_xa_state *xas, bool rewind)
+/* cc_xas_load() for writers, which see a pending entry. */
+static __always_inline void *__cc_xas_load(struct cc_xa_state *xas, bool rewind)
 {
 	void *entry = cc_xas_start(xas);
 	struct cc_xa_node *node;
@@ -279,6 +265,31 @@ void *cc_xas_load(struct cc_xa_state *xas, bool rewind)
 		cc_xas_rewind_refcnt(xas);
 
 	return entry;
+}
+
+/**
+ * cc_xas_load() - Load an entry from the XArray (advanced).
+ * @xas: XArray operation state.
+ *
+ * Usually walks the @xas to the appropriate state to load the entry
+ * stored at xa_index.  However, it will do nothing and return %NULL if
+ * @xas is in an error state.  cc_xas_load() will never expand the tree.
+ *
+ * If the cc_xa_state is set up to operate on a multi-index entry, cc_xas_load()
+ * may return %NULL or an internal entry, even if there are entries
+ * present within the range specified by @xas.
+ *
+ * A pending entry (see %CC_XA_PENDING_ENTRY) reads as %NULL: the store that
+ * put it there has not stored its entry yet, and may still give up.
+ *
+ * Context: Any context.  The caller should hold the xa_lock or the RCU lock.
+ * Return: Usually an entry in the XArray, but see description for exceptions.
+ */
+void *cc_xas_load(struct cc_xa_state *xas, bool rewind)
+{
+	void *entry = __cc_xas_load(xas, rewind);
+
+	return cc_xa_is_pending(entry) ? NULL : entry;
 }
 EXPORT_SYMBOL_GPL(cc_xas_load);
 
@@ -1140,22 +1151,30 @@ undo:
  * are dropped rather than restored.  A value @entry is stored by
  * cc_xas_store_values() instead.
  *
+ * While sibling slots are still to be taken, the canonical slot holds
+ * %CC_XA_PENDING_ENTRY, which lookups read as an empty slot.  @entry replaces
+ * it once every slot is taken, so a lookup sees all of @entry or none of it,
+ * and never an entry whose store fails.  With @defer the pending entry stays
+ * for the caller to replace: a store of several leaves publishes them only
+ * once it has taken all of them.
+ *
  * With @expect, a sibling slot is only taken when it is empty or holds a
  * value.  On failure *@firstp is the entry that was in the way.
  */
 static __always_inline bool
 cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
-		   void **firstp, void *entry, bool expect, int *count,
-		   int *values)
+		   void **firstp, void *entry, bool expect, bool defer,
+		   int *count, int *values)
 {
 	unsigned int offset = xas->xa_offset;
 	unsigned int max = offset + xas->xa_sibs;
 	void *sibling = cc_xa_mk_sibling(offset);
-	void *first = *firstp, *prev = first, *curr;
+	void *first = *firstp, *prev = first, *curr, *head;
 	bool value = cc_xa_is_value(entry);
 	unsigned long taken = 0;
 	int dropped = 0, dropped_values = 0;
 	bool whole = first && max > offset;
+	bool pending;
 	unsigned int i;
 
 	BUILD_BUG_ON(CC_XA_CHUNK_SIZE > BITS_PER_LONG);
@@ -1178,7 +1197,11 @@ cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
 		return false;
 	}
 
-	curr = __sync_val_compare_and_swap(&node->slots[offset], first, entry);
+	/* Sibling slots to take: hold the canonical slot until they are ours. */
+	pending = max > offset && !whole;
+	head = pending ? CC_XA_PENDING_ENTRY : entry;
+
+	curr = __sync_val_compare_and_swap(&node->slots[offset], first, head);
 	if (curr != first) {
 		*firstp = curr;
 		return false;
@@ -1224,6 +1247,12 @@ cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
 		*count += !curr;
 		*values += !cc_xa_is_value(prev) - !value;
 	}
+	if (pending && !defer) {
+		/* Every slot is ours: publish @entry. */
+		curr = __sync_val_compare_and_swap(&node->slots[offset],
+						   CC_XA_PENDING_ENTRY, entry);
+		CC_XA_NODE_BUG_ON(node, curr != CC_XA_PENDING_ENTRY);
+	}
 	return true;
 
 undo:
@@ -1236,8 +1265,8 @@ undo:
 						   NULL);
 		CC_XA_NODE_BUG_ON(node, curr != sibling);
 	}
-	curr = __sync_val_compare_and_swap(&node->slots[offset], entry, first);
-	CC_XA_NODE_BUG_ON(node, curr != entry);
+	curr = __sync_val_compare_and_swap(&node->slots[offset], head, first);
+	CC_XA_NODE_BUG_ON(node, curr != head);
 	*count = -dropped;
 	*values = -dropped_values;
 	return false;
@@ -1337,7 +1366,8 @@ static void cc_xas_init_slot_marks(const struct cc_xa_state *xas);
 
 static __always_inline void *
 __cc_xas_store_node(struct cc_xa_state *xas, void *entry,
-		    enum cc_xa_store_mode mode, void *expected, bool *full)
+		    enum cc_xa_store_mode mode, void *expected, bool *full,
+		    bool defer)
 {
 	bool expect = mode != CC_XA_STORE_PLAIN;
 	struct cc_xa_node *node;
@@ -1352,7 +1382,7 @@ __cc_xas_store_node(struct cc_xa_state *xas, void *entry,
 		bool allow_root = !cc_xa_is_node(entry) && !cc_xa_is_zero(entry);
 		first = cc_xas_create(xas, allow_root);	// create slot to move pointer in
 	} else {
-		first = cc_xas_load(xas, false);		// if entry is NULL -> no store?
+		first = __cc_xas_load(xas, false);	// if entry is NULL -> no store?
 	}
 
 	if (cc_xas_invalid(xas))
@@ -1408,7 +1438,7 @@ __cc_xas_store_node(struct cc_xa_state *xas, void *entry,
 	curr = first;
 	if (entry)
 		stored = cc_xas_store_slots(xas, node, &curr, entry, expect,
-					    &count, &values);
+					    defer, &count, &values);
 	else
 		stored = cc_xas_erase_slots(xas, node, &curr, &count, &values,
 					    mode == CC_XA_STORE_PLAIN, full);
@@ -1427,9 +1457,9 @@ out:
 /* The same out of line, for the stores that go from leaf to leaf. */
 static noinline void *cc_xas_store_node(struct cc_xa_state *xas, void *entry,
 					enum cc_xa_store_mode mode,
-					void *expected, bool *full)
+					void *expected, bool *full, bool defer)
 {
-	return __cc_xas_store_node(xas, entry, mode, expected, full);
+	return __cc_xas_store_node(xas, entry, mode, expected, full, defer);
 }
 
 /*
@@ -1481,7 +1511,8 @@ static void cc_xas_erase_leaves(struct cc_xa_state *xas, void *first)
 	while (full && ++next) {
 		full = false;
 		cc_xas_set_leaf(xas, next);
-		cc_xas_store_node(xas, NULL, CC_XA_STORE_EXACT, first, &full);
+		cc_xas_store_node(xas, NULL, CC_XA_STORE_EXACT, first, &full,
+				  false);
 		next |= CC_XA_CHUNK_MASK;
 	}
 	/* Back to the slot the caller emptied; the last probe found the end. */
@@ -1510,17 +1541,47 @@ static void cc_xas_replace_leaves(struct cc_xa_state *xas, void *first,
 	     at && cc_xa_leaf_entry_at(xas->xa, at) == first;
 	     at += CC_XA_CHUNK_SIZE) {
 		cc_xas_set_leaf(xas, at);
-		cc_xas_store_node(xas, entry, CC_XA_STORE_PLAIN, NULL, &full);
+		cc_xas_store_node(xas, entry, CC_XA_STORE_PLAIN, NULL, &full,
+				  false);
 	}
 	for (at = leaf; at && cc_xa_leaf_entry_at(xas->xa, at - 1) == first;) {
 		at -= CC_XA_CHUNK_SIZE;
 		cc_xas_set_leaf(xas, at);
-		cc_xas_store_node(xas, entry, CC_XA_STORE_PLAIN, NULL, &full);
+		cc_xas_store_node(xas, entry, CC_XA_STORE_PLAIN, NULL, &full,
+				  false);
 	}
 	xas->xa_shift = shift;
 	xas->xa_sibs = sibs;
 	cc_xas_set(xas, index);
 	cc_xas_load(xas, true);
+}
+
+/*
+ * A store of several leaves has taken all of them, each with a pending entry
+ * in its canonical slot.  Replace those with @entry, first leaf to last.  A
+ * leaf that held @entry already took no pending entry.  The leaves cannot be
+ * deleted meanwhile: their slots are in use.
+ */
+static noinline void cc_xas_publish_leaves(struct cc_xa_state *xas,
+					   unsigned long base,
+					   unsigned long leaves, void *entry)
+{
+	unsigned long i;
+
+	for (i = 0; i < leaves; i++) {
+		struct cc_xa_node *node;
+		void *curr;
+
+		cc_xas_set_leaf(xas, base + i * CC_XA_CHUNK_SIZE);
+		__cc_xas_load(xas, false);
+		node = xas->xa_node;
+		CC_XA_BUG_ON(xas->xa, cc_xas_not_node(node) || node->shift);
+		curr = __sync_val_compare_and_swap(&node->slots[0],
+						   CC_XA_PENDING_ENTRY, entry);
+		CC_XA_NODE_BUG_ON(node, curr != CC_XA_PENDING_ENTRY &&
+					curr != entry);
+		cc_xas_rewind_refcnt(xas);
+	}
 }
 
 /*
@@ -1530,9 +1591,11 @@ static void cc_xas_replace_leaves(struct cc_xa_state *xas, void *first,
  * canonical slot of its own in every leaf.
  *
  * The leaves are filled first to last and emptied again last to first if one
- * of them cannot be taken, so a failed store leaves nothing of @entry.  The
- * first leaf obeys @expect; the others must be empty or hold values.  On
- * success the cursor is at the first leaf and describes that leaf.
+ * of them cannot be taken, so a failed store leaves nothing of @entry.  Each
+ * leaf holds a pending entry until all of them are taken; only then is @entry
+ * published, first leaf to last, so a failed store is never seen.  The first
+ * leaf obeys @expect; the others must be empty or hold values.  On success
+ * the cursor is at the first leaf and describes that leaf.
  */
 static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 			    bool expect, void *expected)
@@ -1546,7 +1609,8 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 	long err;
 
 	if (shift < CC_XA_CHUNK_SHIFT || cc_xas_error(xas)) {
-		first = __cc_xas_store_node(xas, entry, mode, expected, &full);
+		first = __cc_xas_store_node(xas, entry, mode, expected, &full,
+					    false);
 		if (cc_xas_error(xas))
 			return first;
 		if (full)
@@ -1571,7 +1635,7 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 		for (i = 0; i < leaves; i++) {
 			cc_xas_set_leaf(xas, base + i * CC_XA_CHUNK_SIZE);
 			curr = cc_xas_store_node(xas, NULL, mode, expected,
-						 &full);
+						 &full, false);
 			if (!i)
 				first = curr;
 			if (expect || cc_xas_error(xas))
@@ -1601,7 +1665,8 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 
 	for (i = 0; i < leaves; i++) {
 		cc_xas_set_leaf(xas, base + i * CC_XA_CHUNK_SIZE);
-		curr = cc_xas_store_node(xas, entry, mode, expected, &full);
+		curr = cc_xas_store_node(xas, entry, mode, expected, &full,
+					 leaves > 1);
 		if (!i)
 			first = curr;
 		if (cc_xas_error(xas))
@@ -1610,6 +1675,8 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 			mode = CC_XA_STORE_VACANT;
 	}
 	if (i == leaves) {
+		if (leaves > 1 && !cc_xa_is_value(entry))
+			cc_xas_publish_leaves(xas, base, leaves, entry);
 done:
 		/* The state keeps its range; the cursor is at its start. */
 		cc_xas_set_leaf(xas, base);
@@ -1621,12 +1688,19 @@ done:
 
 	err = cc_xas_error(xas);
 	while (i--) {
-		cc_xas_set_leaf(xas, base + i * CC_XA_CHUNK_SIZE);
-		if (cc_xa_is_value(entry))
+		unsigned long at = base + i * CC_XA_CHUNK_SIZE;
+
+		cc_xas_set_leaf(xas, at);
+		if (cc_xa_is_value(entry)) {
 			cc_xas_erase_values(xas, entry);
-		else
-			cc_xas_store_node(xas, NULL, CC_XA_STORE_EXACT, entry,
-					  &full);
+			continue;
+		}
+		/* A leaf holds the pending entry, or @entry if it had it. */
+		curr = __cc_xas_load(xas, true);
+		cc_xas_set_leaf(xas, at);
+		cc_xas_store_node(xas, NULL, CC_XA_STORE_EXACT,
+				  cc_xa_is_pending(curr) ? curr : entry, &full,
+				  false);
 	}
 fail:
 	xas->xa_index = base;
@@ -2296,7 +2370,7 @@ void *__cc_xas_prev(struct cc_xa_state *xas)
 	for (;;) {
 		entry = cc_xa_entry(xas->xa, xas->xa_node, xas->xa_offset);
 		if (!cc_xa_is_node(entry))
-			return entry;
+			return cc_xa_is_pending(entry) ? NULL : entry;
 
 		//xas->xa_node = cc_xa_to_node(entry);
 		cc_xas_set_xa_node(xas, cc_xa_to_node(entry));
@@ -2337,7 +2411,7 @@ void *__cc_xas_next(struct cc_xa_state *xas)
 	for (;;) {
 		entry = cc_xa_entry(xas->xa, xas->xa_node, xas->xa_offset);
 		if (!cc_xa_is_node(entry))
-			return entry;
+			return cc_xa_is_pending(entry) ? NULL : entry;
 
 		//xas->xa_node = cc_xa_to_node(entry);
 		cc_xas_set_xa_node(xas, cc_xa_to_node(entry));
@@ -2410,7 +2484,8 @@ void *cc_xas_find(struct cc_xa_state *xas, unsigned long max)
 			xas->xa_offset = 0;
 			continue;
 		}
-		if (entry && !cc_xa_is_sibling(entry)) {
+		if (entry && !cc_xa_is_sibling(entry) &&
+		    !cc_xa_is_pending(entry)) {
 			if (entry != skip || xas->xa_index != next ||
 			    cc_xa_leaf_entry(xas->xa, xas->xa_node) != entry) {
 				cc_xas_rewind_refcnt(xas);
@@ -2530,6 +2605,10 @@ void *cc_xas_find_marked(struct cc_xa_state *xas, unsigned long max, cc_xa_mark_
 			continue;
 		if (cc_xa_is_sibling(entry))
 			continue;
+		if (cc_xa_is_pending(entry)) {
+			advance = true;
+			continue;
+		}
 		if (!cc_xa_is_node(entry)) {
 			if (entry != skip || xas->xa_index != next ||
 			    cc_xa_leaf_entry(xas->xa, xas->xa_node) != entry)
@@ -2559,6 +2638,9 @@ EXPORT_SYMBOL_GPL(cc_xas_find_marked);
  * @xas: XArray operation state.
  *
  * The @xas describes both a range and a position within that range.
+ *
+ * A pending entry is returned as it is: a store of several slots is taking
+ * that range and stands in the way, although lookups read the slot as empty.
  *
  * Context: Any context.  Expects xa_lock to be held.
  * Return: The next entry in the range covered by @xas or %NULL.
@@ -3659,6 +3741,8 @@ static void cc_xa_dump_entry(const void *entry, unsigned long index, unsigned lo
 		pr_cont("sibling (slot %ld)\n", cc_xa_to_sibling(entry));
 	else if (cc_xa_is_zero(entry))
 		pr_cont("zero (%ld)\n", cc_xa_to_internal(entry));
+	else if (cc_xa_is_pending(entry))
+		pr_cont("pending (%ld)\n", cc_xa_to_internal(entry));
 	else
 		pr_cont("UNKNOWN ENTRY (@%px)\n", entry);
 }
