@@ -18,12 +18,31 @@ static void (*intruder)(void);
 static void **watched_first, **watched_last;
 static bool watch_all;
 static unsigned int countdown;
+static struct xarray tree;
+
+/*
+ * The intruder stands for another thread.  Where the operation holds
+ * xa_lock, as cc_xas_expand() does while it publishes a new root, that
+ * thread would wait for the lock, and running the intruder there would
+ * deadlock on it.  Such writes do not count; the next write outside the
+ * lock takes their turn.
+ */
+static bool xa_lock_held(void)
+{
+	pthread_mutex_t *lock = &CC_XARRAY(&tree)->xa_lock;
+
+	if (pthread_mutex_trylock(lock))
+		return true;
+	pthread_mutex_unlock(lock);
+	return false;
+}
 
 /* Run the intruder before the countdown-th write to a watched slot. */
 static void scheduled_write(void *slot)
 {
 	if (intruder && (watch_all || ((void **)slot >= watched_first &&
-	    (void **)slot <= watched_last)) && !countdown--) {
+	    (void **)slot <= watched_last)) && !xa_lock_held() &&
+	    !countdown--) {
 		void (*run)(void) = intruder;
 
 		intruder = NULL;
