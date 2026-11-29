@@ -1608,6 +1608,16 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 	bool full = false;
 	long err;
 
+	/*
+	 * A range of several slots holds a value in each slot, and a conflict
+	 * scan of it names the last value it saw.  A store that expects a
+	 * value or nothing takes the range as long as it holds nothing else,
+	 * as xas_store() does after its scan.
+	 */
+	if (expect && entry && (shift || sibs) &&
+	    (!expected || cc_xa_is_value(expected)))
+		mode = CC_XA_STORE_VACANT;
+
 	if (shift < CC_XA_CHUNK_SHIFT || cc_xas_error(xas)) {
 		first = __cc_xas_store_node(xas, entry, mode, expected, &full,
 					    false);
@@ -1746,13 +1756,21 @@ EXPORT_SYMBOL_GPL(cc_xas_store);
  * without a lock excluding other writers.  A concurrent insertion between
  * the check and the store is then reported instead of silently replaced.
  *
- * Only the canonical slot is compared.  For a multi-index store this does
- * not compare sibling slots or make the multi-slot update atomic.
+ * Through a state of an order above zero, a store of an entry with @old
+ * %NULL or a value takes the range if each of its slots is still empty or
+ * holds a value, and replaces those values.  Every slot of a range holds a
+ * value of its own, so a conflict scan of the range sees several of them,
+ * and @old is only the last one it saw; xas_store() replaces them all after
+ * the scan.  The store fails with -EEXIST if it finds anything else in the
+ * range, and nobody sees @entry before it has taken the whole range.  With
+ * another @old, or for a single slot, only the canonical slot is compared
+ * with @old.
  *
  * Releases retained traversal references on every return.  The cursor and
  * error state are preserved; callers must release the cursor separately.
  *
- * Return: The entry found at this index (equal to @old on success).
+ * Return: The entry found at this index (equal to @old on success of a
+ * single-slot store).
  */
 void *cc_xas_store_expected(struct cc_xa_state *xas, void *old, void *entry)
 {

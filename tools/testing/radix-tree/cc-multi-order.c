@@ -1310,6 +1310,123 @@ static void far_conflict(void)
 	end();
 }
 
+/*
+ * The conflict scan of __filemap_add_folio(), then its store with the last
+ * entry the scan saw.
+ */
+static int add_scanned(unsigned long index, unsigned int order, void *entry)
+{
+	CC_XA_STATE_ORDER(xas, XA, index, order);
+	void *seen, *old;
+	int err;
+
+	do {
+		old = NULL;
+		cc_xas_for_each_conflict(&xas, seen) {
+			old = seen;
+			if (!cc_xa_is_value(seen)) {
+				cc_xas_set_err(&xas, -EEXIST);
+				break;
+			}
+		}
+		if (cc_xas_error(&xas))
+			break;
+		cc_xas_store_expected(&xas, old, entry);
+	} while (cc_xas_nomem(&xas, GFP_KERNEL));
+	err = cc_xas_error(&xas);
+	cc_xas_clear_xa_node(&xas);
+	return err;
+}
+
+/*
+ * A shadow is one entry per index, so the scan sees one per evicted page and
+ * names the last.  The store takes the range all the same, as xas_store()
+ * does, unless the range holds something other than shadows.
+ */
+static void insert_over_shadows(void)
+{
+	struct cc_xa_node *node = begin("insert-over-shadows");
+	unsigned long i;
+
+	/* Order-0 folios evicted one by one. */
+	for (i = 0; i < NR; i++)
+		EXPECT(!insert(BASE + i, 0, cc_xa_mk_value(i + 1)));
+	EXPECT(!add_scanned(BASE, ORDER, &big));
+	EXPECT(holds(BASE, NR, &big) == NR);
+	counted(node);
+	EXPECT(!erase(BASE, ORDER));
+
+	/* Only some of them evicted; the canonical slot is empty. */
+	EXPECT(!insert(BASE + 2, 0, cc_xa_mk_value(3)));
+	EXPECT(!add_scanned(BASE, ORDER, &big));
+	EXPECT(holds(BASE, NR, &big) == NR);
+	EXPECT(!erase(BASE, ORDER));
+
+	/* A large folio evicted: the same shadow in every slot. */
+	EXPECT(!store_order(BASE, ORDER, SHADOW));
+	EXPECT(holds(BASE, NR, SHADOW) == NR);
+	EXPECT(!add_scanned(BASE, ORDER, &big));
+	EXPECT(holds(BASE, NR, &big) == NR);
+	EXPECT(!erase(BASE, ORDER));
+	counted(node);
+
+	/* A folio in the range: the scan reports it. */
+	EXPECT(!insert(BASE, 0, cc_xa_mk_value(1)));
+	EXPECT(!insert(BASE + 2, 0, &other));
+	EXPECT(add_scanned(BASE, ORDER, &big) == -EEXIST);
+	EXPECT(cc_xa_load(XA, BASE) == cc_xa_mk_value(1));
+	EXPECT(cc_xa_load(XA, BASE + 2) == &other);
+	EXPECT(!holds(BASE, NR, &big));
+	EXPECT(!erase(BASE, 0) && !erase(BASE + 2, 0));
+
+	/* A folio that arrives after the scan: the store fails, whole. */
+	{
+		CC_XA_STATE_ORDER(xas, XA, BASE, ORDER);
+
+		EXPECT(!insert(BASE + 1, 0, cc_xa_mk_value(2)));
+		EXPECT(!insert(BASE + 3, 0, &other));
+		cc_xas_store_expected(&xas, cc_xa_mk_value(2), &big);
+		EXPECT(cc_xas_error(&xas) == -EEXIST);
+		cc_xas_clear_xa_node(&xas);
+		EXPECT(!holds(BASE, NR, &big));
+		EXPECT(cc_xa_load(XA, BASE + 3) == &other);
+		/* The shadow it displaced is dropped, not put back. */
+		EXPECT(!cc_xa_load(XA, BASE + 1));
+		EXPECT(!erase(BASE + 3, 0));
+	}
+
+	/* A single slot still compares the expected shadow. */
+	{
+		CC_XA_STATE(xas, XA, BASE);
+
+		EXPECT(!insert(BASE, 0, cc_xa_mk_value(2)));
+		cc_xas_store_expected(&xas, cc_xa_mk_value(1), &big);
+		EXPECT(cc_xas_error(&xas) == -EEXIST);
+		cc_xas_clear_xa_node(&xas);
+		EXPECT(cc_xa_load(XA, BASE) == cc_xa_mk_value(2));
+		EXPECT(!erase(BASE, 0));
+	}
+	counted(node);
+	end();
+
+	/* Two leaves, shadows in both. */
+	begin("insert-over-shadows far");
+	EXPECT(!insert(FAR + 5, 0, cc_xa_mk_value(1)));
+	EXPECT(!insert(FAR + 70, 0, cc_xa_mk_value(2)));
+	EXPECT(!add_scanned(FAR, FAR_ORDER, &big));
+	EXPECT(holds(FAR, FAR_NR, &big) == FAR_NR);
+	far_counted(FAR_NR);
+	EXPECT(!erase(FAR, FAR_ORDER));
+	/* Only the second leaf. */
+	EXPECT(!insert(FAR + 100, 0, cc_xa_mk_value(3)));
+	EXPECT(!add_scanned(FAR, FAR_ORDER, &big));
+	EXPECT(holds(FAR, FAR_NR, &big) == FAR_NR);
+	EXPECT(!erase(FAR, FAR_ORDER));
+	EXPECT(holds(FAR, FAR_NR, NULL) == FAR_NR);
+	far_counted(FAR_NR);
+	end();
+}
+
 static int small[NR];
 
 /*
@@ -1948,6 +2065,7 @@ int main(int argc, char **argv)
 		{ "far-conflict", far_conflict },
 		{ "far-count", far_count },
 		{ "delete-range", delete_range },
+		{ "insert-over-shadows", insert_over_shadows },
 	};
 	unsigned int i, failed = 0;
 

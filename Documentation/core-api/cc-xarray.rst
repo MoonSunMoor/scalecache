@@ -293,6 +293,13 @@ slots one CAS at a time and provides the guarantees as follows.
   after it has read the canonical slot.
 * ``cc_xas_store_expected()`` records ``-EEXIST`` when its index lies inside
   another entry or when the canonical slot holds a larger entry.
+* ``cc_xas_store_expected()`` of an entry through a state of an order above
+  zero, with an expected value of ``NULL`` or a value, takes the range if
+  every slot is still empty or holds a value.  A value is one entry per
+  index, so the conflict scan of ``__filemap_add_folio()`` sees one shadow
+  per evicted page and names the last; ``xas_store()`` replaces them all.
+  The copy of that function therefore passes what its scan saw, as it does
+  for an order-0 folio, and needs no change.
 * A multi-index pointer entry is deleted, replaced or split only by its
   owner, as the holder of a folio lock is.  The owner may replace it with
   ``cc_xas_store()`` through a state of any order at any index of the entry,
