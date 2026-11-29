@@ -1090,6 +1090,9 @@ static bool cc_xas_store_values(struct cc_xa_state *xas,
 	unsigned long taken = 0, empty = 0, value = 0;
 	unsigned int i;
 
+	/* See cc_xas_store_slots(). */
+	CC_XA_NODE_BUG_ON(node, node->shift);
+
 	if (whole) {
 		for (i = max; i > offset; i--) {
 			if (__sync_val_compare_and_swap(&node->slots[i], sibling,
@@ -1111,8 +1114,6 @@ static bool cc_xas_store_values(struct cc_xa_state *xas,
 		*firstp = curr;
 		return false;
 	}
-	if (cc_xa_is_node(first) && node->shift)
-		cc_xas_free_nodes(xas, cc_xa_to_node(first));
 	*count += !first;
 	*values += !cc_xa_is_value(first);
 
@@ -1130,8 +1131,6 @@ static bool cc_xas_store_values(struct cc_xa_state *xas,
 			empty |= 1UL << i;
 		if (cc_xa_is_value(curr))
 			value |= 1UL << i;
-		if (cc_xa_is_node(curr) && node->shift)
-			cc_xas_free_nodes(xas, cc_xa_to_node(curr));
 		*count += !curr;
 		*values += !cc_xa_is_value(curr);
 	}
@@ -1180,6 +1179,13 @@ undo:
  *
  * With @expect, a sibling slot is only taken when it is empty or holds a
  * value.  On failure *@firstp is the entry that was in the way.
+ *
+ * @node is a leaf: an entry of a leaf or more fills every leaf of its range
+ * (see __cc_xas_store()), because a deleted cc node stays linked to its
+ * parent and cannot give up its slot.  So the slots written here never hold
+ * a node.  Nor may they: cc_xas_free_nodes() frees at once, without the
+ * refcnt check that a node still held by a walker needs.  The same holds for
+ * cc_xas_store_values() and cc_xas_erase_slots().
  */
 static __always_inline bool
 cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
@@ -1198,6 +1204,7 @@ cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
 	unsigned int i;
 
 	BUILD_BUG_ON(CC_XA_CHUNK_SIZE > BITS_PER_LONG);
+	CC_XA_NODE_BUG_ON(node, node->shift);
 
 	/* Does the entry in the canonical slot already cover this range? */
 	for (i = offset + 1; whole && i <= max; i++)
@@ -1232,8 +1239,6 @@ cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
 		curr = sibling;
 		goto undo;
 	}
-	if (cc_xa_is_node(first) && node->shift)
-		cc_xas_free_nodes(xas, cc_xa_to_node(first));
 	*count += !first;
 	*values += !cc_xa_is_value(first) - !value;
 
@@ -1257,8 +1262,6 @@ cc_xas_store_slots(struct cc_xa_state *xas, struct cc_xa_node *node,
 							sibling) != curr)
 				goto undo;
 			taken |= 1UL << i;
-			if (cc_xa_is_node(curr) && node->shift)
-				cc_xas_free_nodes(xas, cc_xa_to_node(curr));
 			if (curr) {
 				dropped++;
 				dropped_values += cc_xa_is_value(prev);
@@ -1318,6 +1321,9 @@ static bool cc_xas_erase_slots(struct cc_xa_state *xas,
 	bool filled;
 	unsigned int i;
 
+	/* See cc_xas_store_slots(). */
+	CC_XA_NODE_BUG_ON(node, node->shift);
+
 	/*
 	 * A value is never multi-index.  Siblings that refer to this slot
 	 * belong to an entry that replaced the value since it was loaded.
@@ -1363,8 +1369,6 @@ static bool cc_xas_erase_slots(struct cc_xa_state *xas,
 		*firstp = curr;
 		return false;
 	}
-	if (cc_xa_is_node(first) && node->shift)
-		cc_xas_free_nodes(xas, cc_xa_to_node(first));
 	*count -= !!first;
 	*values -= cc_xa_is_value(first);
 	*full = filled;
@@ -1624,7 +1628,8 @@ static void *__cc_xas_store(struct cc_xa_state *xas, void *entry,
 					      CC_XA_STORE_PLAIN;
 	unsigned char shift = xas->xa_shift, sibs = xas->xa_sibs;
 	unsigned long base, leaves, i;
-	void *first = NULL, *curr;
+	/* curr is set in the loop over the leaves, which runs at least once. */
+	void *first = NULL, *curr = NULL;
 	bool full = false;
 	long err;
 

@@ -177,6 +177,13 @@ static void cc_page_cache_store(struct cc_xa_state *xas, struct folio *folio,
 		if (likely(!error))
 			return;
 
+		/*
+		 * Only a folio in the tree head loses its slot this way, so the
+		 * retry never meets the after-split folios that
+		 * mm/huge_memory.c removes: their slots hold the frozen folio
+		 * they came from, not @folio, but a folio of several pages
+		 * never sits in the head.
+		 */
 		BUG_ON(error != -EEXIST);
 		BUG_ON(cc_xa_load(xas->xa, xas->xa_index) != folio);
 		cc_xas_reset(xas);

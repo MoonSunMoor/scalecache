@@ -488,6 +488,12 @@ do.  ``cc_xas_delete_node()`` reads a node after dropping its own cursor
 reference while it holds the node's ``gc_flag``; a collector that frees
 nodes without the full safe point must exclude that window too.
 
+A store of several leaves creates the leaves of its range before it writes
+the first slot, so that it fails with ``-ENOMEM`` only before changing one,
+and holds no reference to them in between.  A collector must not free such
+a leaf either: its safe point has to exclude stores in progress, not only
+walkers that hold references.
+
 This cc-core port does not connect garbage collection to file release.
 Logical shadow cleanup therefore does not promise eventual physical
 reclamation.  A later integration must establish the safe point before
