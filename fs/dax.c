@@ -693,7 +693,6 @@ static void *grab_mapping_entry(struct xa_state *xas,
 	unsigned long index = xas->xa_index;
 	bool pmd_downgrade;	/* splitting PMD entry into PTE entries? */
 	void *entry;
-	unsigned long flags;
 
 retry:
 	pmd_downgrade = false;
@@ -742,9 +741,7 @@ retry:
 		xas_store(xas, NULL);	/* undo the PMD join */
 		dax_wake_entry(xas, entry, WAKE_ALL);
 
-		spin_lock_irqsave(&mapping->nr_lock, flags);
 		mapping->nrpages -= PG_PMD_NR;
-		spin_unlock_irqrestore(&mapping->nr_lock, flags);
 
 		entry = NULL;
 		xas_set(xas, index);
@@ -762,9 +759,7 @@ retry:
 		if (xas_error(xas))
 			goto out_unlock;
 
-		spin_lock_irqsave(&mapping->nr_lock, flags);
 		mapping->nrpages += 1UL << order;
-		spin_unlock_irqrestore(&mapping->nr_lock, flags);
 	}
 
 out_unlock:
@@ -866,7 +861,6 @@ static int __dax_invalidate_entry(struct address_space *mapping,
 	XA_STATE(xas, &mapping->i_pages, index);
 	int ret = 0;
 	void *entry;
-	unsigned long flags;
 
 	xas_lock_irq(&xas);
 	entry = get_next_unlocked_entry(&xas, 0);
@@ -879,9 +873,7 @@ static int __dax_invalidate_entry(struct address_space *mapping,
 	dax_disassociate_entry(entry, mapping, trunc);
 	xas_store(&xas, NULL);
 
-	spin_lock_irqsave(&mapping->nr_lock, flags);
 	mapping->nrpages -= 1UL << dax_entry_order(entry);
-	spin_unlock_irqrestore(&mapping->nr_lock, flags);
 
 	ret = 1;
 out:
@@ -945,7 +937,6 @@ void dax_delete_mapping_range(struct address_space *mapping,
 	void *entry;
 	pgoff_t start_idx = start >> PAGE_SHIFT;
 	pgoff_t end_idx;
-	unsigned long flags;
 	XA_STATE(xas, &mapping->i_pages, start_idx);
 
 	/* If end == LLONG_MAX, all pages from start to till end of file */
@@ -963,9 +954,7 @@ void dax_delete_mapping_range(struct address_space *mapping,
 			continue;
 		dax_disassociate_entry(entry, mapping, true);
 		xas_store(&xas, NULL);
-		spin_lock_irqsave(&mapping->nr_lock, flags);
 		mapping->nrpages -= 1UL << dax_entry_order(entry);
-		spin_unlock_irqrestore(&mapping->nr_lock, flags);
 		put_unlocked_entry(&xas, entry, WAKE_ALL);
 	}
 	xas_unlock_irq(&xas);

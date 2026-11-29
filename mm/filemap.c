@@ -132,7 +132,6 @@ static void cc_page_cache_delete(struct address_space *mapping,
 static void page_cache_delete(struct address_space *mapping,
 				   struct folio *folio, void *shadow)
 {
-	unsigned long flags;
 
 	XA_STATE(xas, &mapping->i_pages, folio->index);
 	long nr = 1;
@@ -154,9 +153,7 @@ static void page_cache_delete(struct address_space *mapping,
 
 	folio->mapping = NULL;
 	/* Leave folio->index set: truncation lookup relies upon it */
-	spin_lock_irqsave(&mapping->nr_lock, flags);
 	mapping->nrpages -= nr;
-	spin_unlock_irqrestore(&mapping->nr_lock, flags);
 }
 
 /*
@@ -355,7 +352,6 @@ static void page_cache_delete_batch(struct address_space *mapping,
 	long total_pages = 0;
 	int i = 0;
 	struct folio *folio;
-	unsigned long flags;
 
 	if (cc_xas_is_ccxarray(&xas)) {
 		cc_page_cache_delete_batch(mapping, fbatch);
@@ -393,9 +389,7 @@ static void page_cache_delete_batch(struct address_space *mapping,
 		xas_store(&xas, NULL);
 		total_pages += folio_nr_pages(folio);
 	}
-	spin_lock_irqsave(&mapping->nr_lock, flags);
 	mapping->nrpages -= total_pages;
-	spin_unlock_irqrestore(&mapping->nr_lock, flags);
 }
 
 static void cc_page_cache_delete_batch(struct address_space *mapping,
@@ -1108,7 +1102,6 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 	bool huge;
 	long nr;
 	unsigned int forder = folio_order(folio);
-	unsigned long flags;
 
 	if (cc_xas_is_ccxarray(&xas))
 		return __cc_filemap_add_folio(mapping, folio, index, gfp, shadowp);
@@ -1176,9 +1169,7 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 		if (xas_error(&xas))
 			goto unlock;
 
-		spin_lock_irqsave(&mapping->nr_lock, flags);
 		mapping->nrpages += nr;
-		spin_unlock_irqrestore(&mapping->nr_lock, flags);
 
 		/* hugetlb pages do not participate in page cache accounting */
 		if (!huge) {

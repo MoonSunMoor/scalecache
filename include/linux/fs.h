@@ -465,9 +465,11 @@ struct mapping_metadata_bhs {
  * @i_mmap_rwsem: Protects @i_mmap and @i_mmap_writable.
  * @nrpages: Number of page entries.
  * @nrexceptional: ScaleCache exceptional-entry counter.
- * @nr_lock: Serializes generic page-cache and DAX counter updates; dedicated
- *   shmem updates retain their i_pages locking.  Nested inside i_pages or inode
- *   locks with IRQs disabled; never acquire those outer locks while holding it.
+ * @nr_lock: Serializes the @nrpages updates of a ccXArray mapping, which
+ *   change the tree without the i_pages lock.  Other mappings update @nrpages
+ *   under the i_pages lock, as upstream does, and do not take it.  Nested
+ *   inside i_pages or inode locks with IRQs disabled; never acquire those outer
+ *   locks while holding it.
  * @writeback_index: Writeback starts here.
  * @a_ops: Methods.
  * @flags: Error bits and flags (AS_*).
