@@ -98,11 +98,22 @@ static inline bool node_set_mark(struct cc_xa_node *node, unsigned int offset,
 	return __test_and_set_bit(offset, node_marks(node, mark));
 }
 
-/* returns true if the bit was set */
+/*
+ * returns true if the bit was set
+ *
+ * A mark word is shared by every slot of the node, and __test_and_clear_bit()
+ * writes the whole word back.  A lockless deletion clears the marks of its
+ * slot, whether it has them or not, while other callers set marks of other
+ * slots under xa_lock: read first, and leave the word alone unless this bit
+ * is set.  Clearing a bit that is set is left to callers that serialise mark
+ * updates, as the page cache does.
+ */
 static inline bool node_clear_mark(struct cc_xa_node *node, unsigned int offset,
 				cc_xa_mark_t mark)
 {
-	return __test_and_clear_bit(offset, node_marks(node, mark));
+	unsigned long *marks = node_marks(node, mark);
+
+	return test_bit(offset, marks) && __test_and_clear_bit(offset, marks);
 }
 
 static inline bool node_any_mark(struct cc_xa_node *node, cc_xa_mark_t mark)

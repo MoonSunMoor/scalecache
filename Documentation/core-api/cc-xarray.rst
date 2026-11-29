@@ -76,10 +76,14 @@ that holds ``xa_lock`` across a store which may grow the tree sets
 ``xas.xa_lock_held``, as the locked ``cc_xa_*`` functions do for their own
 state.  Without it, growth waits for the lock the caller holds.
 
-Lockless deletion does not follow this rule.  ``cc_xas_init_marks()`` and
-the mark clearing of a ``NULL`` store run without ``xa_lock``, so they are
-not serialized with mark updates or with growth.  This is inherited from
-the original deletion and is not resolved by this port.
+Lockless deletion clears marks without ``xa_lock``: ``cc_xas_init_marks()``
+and the mark clearing of a ``NULL`` store.  A mark word holds that mark for
+every slot of a node, and a bit of it is changed by reading and writing the
+whole word.  So these functions write the word only to clear a bit that is
+set, and the deletion of an entry without marks leaves every mark word
+alone.  Clearing a mark that is set must still be serialized with the other
+mark updates.  Page-cache deletions hold ``xa_lock``, except reclaim
+(``__cc_remove_mapping()``), which can meet a folio that still has a tag.
 
 ``cc_xas_*`` advanced functions use a caller-owned ``struct cc_xa_state``.
 They do not uniformly acquire locks, release references, or encode errors
