@@ -82,8 +82,8 @@ every slot of a node, and a bit of it is changed by reading and writing the
 whole word.  So these functions write the word only to clear a bit that is
 set, and the deletion of an entry without marks leaves every mark word
 alone.  Clearing a mark that is set must still be serialized with the other
-mark updates.  Page-cache deletions hold ``xa_lock``, except reclaim
-(``__cc_remove_mapping()``), which can meet a folio that still has a tag.
+mark updates: page-cache deletions hold ``xa_lock``, except reclaim, which
+takes it in ``__cc_remove_mapping()`` for a folio that has a tag.
 
 ``cc_xas_*`` advanced functions use a caller-owned ``struct cc_xa_state``.
 They do not uniformly acquire locks, release references, or encode errors

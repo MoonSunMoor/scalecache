@@ -780,12 +780,30 @@ cannot_free:
 	return 0;
 }
 
+/* Whether the slot of @folio carries a page cache tag. */
+static bool cc_folio_tagged(struct address_space *mapping, struct folio *folio)
+{
+	CC_XA_STATE(xas, CC_XARRAY(&mapping->i_pages), folio->index);
+	bool tagged;
+
+	rcu_read_lock();
+	/* Keep the cursor on the leaf, not the traversal references. */
+	cc_xas_load(&xas, true);
+	tagged = cc_xas_get_mark(&xas, PAGECACHE_TAG_DIRTY) ||
+		 cc_xas_get_mark(&xas, PAGECACHE_TAG_WRITEBACK) ||
+		 cc_xas_get_mark(&xas, PAGECACHE_TAG_TOWRITE);
+	rcu_read_unlock();
+	cc_xas_clear_xa_node(&xas);
+	return tagged;
+}
+
 static int __cc_remove_mapping(struct address_space *mapping, struct folio *folio,
 			    bool reclaimed, struct mem_cgroup *target_memcg)
 {
 	int refcount;
 	void *shadow = NULL;
 	struct swap_cluster_info *ci;
+	bool tagged = false;
 
 	BUG_ON(!folio_test_locked(folio));
 	BUG_ON(mapping != folio_mapping(folio));
@@ -797,8 +815,24 @@ static int __cc_remove_mapping(struct address_space *mapping, struct folio *foli
 		/*
 		 * cc_xarray stores do not take the i_pages lock.  Disable
 		 * interrupts as xa_lock_irq() would.
+		 *
+		 * Removing the folio clears the tags of its slot, though, and
+		 * clearing a tag that is set changes mark bits that other
+		 * folios share; that needs xa_lock, which the other tag
+		 * updates hold.  A folio that reclaim frees gets no tag
+		 * meanwhile: a dirty tag comes with the dirty flag, which
+		 * makes reclaim give up after the refcount freeze below, a
+		 * towrite tag only goes to a folio with a dirty tag, and a
+		 * writeback tag needs the folio lock.  So take the lock only
+		 * for a folio that has a tag, PAGECACHE_TAG_TOWRITE left
+		 * behind when another writeback cleaned it, as
+		 * __remove_mapping() always does.
 		 */
-		local_irq_disable();
+		tagged = cc_folio_tagged(mapping, folio);
+		if (tagged)
+			xa_lock_irq(&mapping->i_pages);
+		else
+			local_irq_disable();
 	}
 
 	/*
@@ -869,7 +903,10 @@ static int __cc_remove_mapping(struct address_space *mapping, struct folio *foli
 		preempt_disable();
 		__filemap_remove_folio(folio, shadow);
 		preempt_enable();
-		local_irq_enable();
+		if (tagged)
+			xa_unlock_irq(&mapping->i_pages);
+		else
+			local_irq_enable();
 		if (mapping_shrinkable(mapping))
 			inode_lru_list_add(mapping->host);
 		spin_unlock(&mapping->host->i_lock);
@@ -884,7 +921,10 @@ cannot_free:
 	if (folio_test_swapcache(folio)) {
 		swap_cluster_unlock_irq(ci);
 	} else {
-		local_irq_enable();
+		if (tagged)
+			xa_unlock_irq(&mapping->i_pages);
+		else
+			local_irq_enable();
 		spin_unlock(&mapping->host->i_lock);
 	}
 	return 0;
