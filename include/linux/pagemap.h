@@ -387,14 +387,24 @@ static inline void mapping_set_gfp_mask(struct address_space *m, gfp_t mask)
 #define MAX_PAGECACHE_ORDER	min(MAX_XAS_ORDER, PREFERRED_MAX_PAGECACHE_ORDER)
 
 /*
- * A mapping whose i_pages is a ccXArray keeps its folios below PMD size.
- * khugepaged and the PMD mapping paths change the tree with ordinary XArray
- * operations; mapping_pmd_folio_support() is false below PMD order and keeps
- * them away.  The limit applies whenever the order is read, so it does not
- * matter whether the filesystem sets its order range before or after the
- * tree becomes a ccXArray.
+ * A mapping whose i_pages is a ccXArray keeps each folio within one leaf of
+ * the tree, below CC_XA_CHUNK_SIZE pages.
+ *
+ * An entry of a leaf or more is stored in every leaf of its range, since a
+ * cc node stays linked after it is deleted.  It is published and deleted
+ * leaf by leaf, ordinary XArray walks of i_pages that 7.2.8 still has return
+ * it once per leaf, and its cost has not been measured.  The page cache does
+ * not use such entries.
+ *
+ * The limit also keeps the mapping below PMD size: khugepaged and the PMD
+ * mapping paths change the tree with ordinary XArray operations, and
+ * mapping_pmd_folio_support() is false below PMD order and keeps them away.
+ * It applies whenever the order is read, so it does not matter whether the
+ * filesystem sets its order range before or after the tree becomes a
+ * ccXArray.
  */
-#define MAX_CC_PAGECACHE_ORDER	min(MAX_PAGECACHE_ORDER, PMD_ORDER - 1)
+#define MAX_CC_PAGECACHE_ORDER	\
+	min3(MAX_PAGECACHE_ORDER, PMD_ORDER - 1, CC_XA_CHUNK_SHIFT - 1)
 
 static inline bool mapping_is_cc(const struct address_space *mapping)
 {
