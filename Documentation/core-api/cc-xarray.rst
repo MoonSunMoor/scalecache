@@ -20,10 +20,12 @@ not by disabling ``CONFIG_TRANSPARENT_HUGEPAGE`` or ``CONFIG_XARRAY_MULTI``.
 A filesystem turns large folios on for its CC mappings by setting a maximum
 order above zero.  It needs no limit of its own:
 ``mapping_max_folio_order()`` limits a CC mapping to
-``MAX_CC_PAGECACHE_ORDER``, one below PMD order, whatever range the
-filesystem sets.  khugepaged and PMD mappings use ordinary XArray operations
-and ``mapping_pmd_folio_support()`` keeps them away below PMD order.  A
-minimum order above that limit is not supported.
+``MAX_CC_PAGECACHE_ORDER``, the largest order within one leaf (order 5 with
+64-slot nodes), whatever range the filesystem sets.  The page cache
+therefore never holds an entry of a leaf or more.  The limit is also below
+PMD order: khugepaged and PMD mappings use ordinary XArray operations and
+``mapping_pmd_folio_support()`` keeps them away below PMD order.  A minimum
+order above that limit is not supported.
 Do not use DAX on CC mappings: DAX stores multi-order entries with ordinary
 XArray operations.  Direct flush (dflush) is separate from these tree
 interfaces.
@@ -378,7 +380,9 @@ Callers should also know the limits:
   be taken.  Once it has all of them, it publishes them first to last.  A
   delete follows the same pointer from leaf to leaf.  After a successful store or delete the
   state keeps its index and order, as with ``xas_store()``, and its cursor is
-  at the first index of the range.
+  at the first index of the range.  The page cache does not store such
+  entries: ``MAX_CC_PAGECACHE_ORDER`` keeps the folios of a CC mapping
+  within one leaf.
 * Callers see such an entry as one entry all the same.  ``cc_xas_find()``,
   ``cc_xas_find_marked()``, the iterators built on them, ``cc_xa_find_after()``
   and ``cc_xas_pause()`` return it once and continue after its last leaf.
@@ -417,9 +421,19 @@ places, each for a stated reason.
   whether its leaf is being taken.  The only values in a CC mapping are
   shadows, which reclaim may drop at any time; DAX and shmem, whose values
   must not be lost, do not use CC mappings.
-* ``mapping_max_folio_order()`` stops a CC mapping one order below PMD size,
-  because khugepaged and the PMD mapping paths change ``i_pages`` with
-  ordinary XArray operations.
+* ``mapping_max_folio_order()`` stops a CC mapping within one leaf (order 5
+  with 64-slot nodes), where the ordinary XArray goes up to PMD size.  An
+  entry of a leaf or more fills every leaf of its range, below.  It is
+  published and deleted leaf by leaf, and ordinary XArray walks that 7.2.8
+  still makes of ``i_pages`` return it once per leaf:
+  ``inode_do_switch_wbs()`` would move the writeback statistics of such a
+  folio once per leaf.  Its cost has not been measured either.  In 7.2.8 the
+  order of a folio follows the readahead window, 128KB by default, or the
+  length of a write, so the limit seldom applies.  It also keeps khugepaged
+  and the PMD mapping paths, which change ``i_pages`` with ordinary XArray
+  operations, away.  Raising it needs a CC branch in
+  ``inode_do_switch_wbs()``, a check of the other ordinary walks and a
+  measurement.
 
 Shadow cleanup
 ==============
@@ -520,5 +534,13 @@ separate from tree references.  In addition:
   * If it only changes marks and 5.4 had no CC version, check it and
     record the result.  Fix it only if a problem is reproduced.
 
+* Ordinary XArray operations can read a CC tree, since the node layouts
+  match, and some 7.2.8 paths still load or walk ``i_pages`` with them.
+  They do not know ``CC_XA_PENDING_ENTRY``: a load or walk that meets a
+  store of an order above zero returns it as an entry.  A path that does
+  more with what it found than test it for ``NULL`` or a value needs a CC
+  branch once large folios are on, as ``filemap_range_has_writeback()``
+  has.  The loads of ``page_cache_ra_unbounded()`` and
+  ``readahead_expand()`` only stop at it, as at a folio that is present.
 * Keep large folios and DAX disabled for CC mappings until the
   multi-index requirements in "Order and split interfaces" are met.
