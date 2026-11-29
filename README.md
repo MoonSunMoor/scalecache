@@ -19,6 +19,9 @@ insmod jbd3/jbd3.ko && insmod pxt4.ko && mount -t pxt4 <dev> <dir>
 - `pxt4/`는 `./gen.sh <linux 저장소> v7.2.8 <출력>`의 결과와 같아야 합니다. `pxt4/`를 직접 고치지 않고, patch를 고친 뒤 다시 생성합니다.
   - 확인: `./gen.sh ../linux v7.2.8 /tmp/pxg && diff -r /tmp/pxg/pxt4 pxt4`
 - 시험한 커널: `sc-7.2.8-integ` + PR #7–#12. 프로젝트 config(`sc-7.2.8-config`)와 `CONFIG_CPUSETS_V1=y`에서 warning 0, QEMU 디버그 커널(KASAN, lockdep)에서 런타임 시험을 했습니다.
+- patch 0006(large folio)부터는 `MAX_CC_PAGECACHE_ORDER`가 한 leaf 안(PR #15)인 커널이 필요합니다. 그보다 큰 상한의 커널에 대고 빌드하면 `BUILD_BUG_ON`으로 실패합니다.
+  - 시험한 커널: `sc-7.2.8-integ`(`43abd294e589`) + PR #15, #16, #17
+  - QEMU 디버그 커널에서 `lfolio`, `quick`, `pressure`를 돌렸습니다. pxt4의 folio order는 최대 5입니다.
 
 ## patch 고치기
 
@@ -50,6 +53,7 @@ git format-patch -o <이 브랜치>/patches base
 | 0003 cc_xarray page cache | inode cache 생성자에서 `inode_init_once()` 뒤 `i_pages`를 `cc_xa_init_flags(…, CC_XA_FLAGS_ACCOUNT)` | 6.6.8은 `inode_init_once()` 복사본을 썼고 `nr_lock` 초기화가 빠져 있었음, inode마다 printk |
 | 0004 dflush | `mm/page-writeback.c`: 7.2.8 `balance_dirty_pages()`와 static helper 복사 + pause 뒤 `wb_do_writeback_modified()`. 등록이 성공한 뒤 hook 설정 | 6.6.8 사본은 6.6.8 본문, `mm/internal.h` 사본 포함. hook을 init 처음에 걸고 실패해도 남김 |
 | 0005 order 0, DAX 없음 | `s_max_folio_order` 0, page보다 큰 block size 거부, `dax`/`dax=always`/`dax=inode` 거부, cc 매핑은 DAX 안 씀 | 6.6.8 ext4에는 large folio가 없었음 |
+| 0006 large folio | 0005의 `s_max_folio_order` 0을 지움. 커널이 cc 매핑을 order 5(한 leaf 안)로 제한하고, 그 상한이 leaf 안인지 `BUILD_BUG_ON`으로 확인. page보다 큰 block size와 DAX는 계속 거부 | 6.6.8에는 없음 |
 
 ## 7.2.8 커널과 맞춰야 하는 것
 

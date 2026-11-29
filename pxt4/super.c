@@ -5137,16 +5137,22 @@ static int pxt4_check_large_folio(struct super_block *sb)
 	}
 
 	/*
-	 * ScaleCache: cc mappings hold order-0 folios only, so keep every
-	 * mapping at order 0 and refuse block sizes above PAGE_SIZE, which
-	 * need large folios.
+	 * ScaleCache: cc mappings take large folios up to
+	 * MAX_CC_PAGECACHE_ORDER, which mapping_max_folio_order() applies
+	 * whatever order pxt4 sets.  The ScaleCache 7.2.8 port supports
+	 * folios within one leaf of the cc_xarray only; a kernel whose limit
+	 * is higher has not been tested with pxt4.
+	 *
+	 * Block sizes above PAGE_SIZE need every folio of a mapping to be
+	 * large (a minimum order above zero), which the port has not tested
+	 * either, so refuse them.
 	 */
+	BUILD_BUG_ON(MAX_CC_PAGECACHE_ORDER > CC_XA_CHUNK_SHIFT - 1);
 	if (sb->s_blocksize > PAGE_SIZE) {
 		pxt4_msg(sb, KERN_ERR, "bs(%lu) > ps(%lu) unsupported for ScaleCache",
 			 sb->s_blocksize, PAGE_SIZE);
 		return -EINVAL;
 	}
-	PXT4_SB(sb)->s_max_folio_order = 0;
 
 	return 0;
 }

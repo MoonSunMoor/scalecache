@@ -1,0 +1,59 @@
+From 5fc62cc38b128010794d4e80f892bb5bc03ca5eb Mon Sep 17 00:00:00 2001
+From: moonsunmoor <moonsunmoor@gmail.com>
+Date: Sun, 29 Nov 2026 15:43:37 +0000
+Subject: [PATCH] pxt4: let cc mappings take large folios
+
+Patch 5 kept every cc mapping at order 0, because the cc page cache of
+the port stored order-0 folios only.  The cc-core has since learnt to
+store, delete, walk and split entries of an order above zero (PR #6),
+and the kernel keeps the folios of a cc mapping within one leaf of the
+tree, order 5 with 64-slot nodes (MAX_CC_PAGECACHE_ORDER).
+
+Stop forcing s_max_folio_order to 0.  pxt4_set_inode_mapping_order()
+then gives regular files the order range of 7.2.8 ext4, and
+mapping_max_folio_order() limits it to MAX_CC_PAGECACHE_ORDER.  A build
+against a kernel whose limit is above one leaf fails, as pxt4 has not
+been tested with such folios.
+
+Block sizes above PAGE_SIZE stay refused: they need a minimum folio
+order above zero, which has not been tested, and DAX stays off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ super.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/super.c b/super.c
+index 4bd8259..1016b91 100644
+--- a/super.c
++++ b/super.c
+@@ -5137,16 +5137,22 @@ static int pxt4_check_large_folio(struct super_block *sb)
+ 	}
+ 
+ 	/*
+-	 * ScaleCache: cc mappings hold order-0 folios only, so keep every
+-	 * mapping at order 0 and refuse block sizes above PAGE_SIZE, which
+-	 * need large folios.
++	 * ScaleCache: cc mappings take large folios up to
++	 * MAX_CC_PAGECACHE_ORDER, which mapping_max_folio_order() applies
++	 * whatever order pxt4 sets.  The ScaleCache 7.2.8 port supports
++	 * folios within one leaf of the cc_xarray only; a kernel whose limit
++	 * is higher has not been tested with pxt4.
++	 *
++	 * Block sizes above PAGE_SIZE need every folio of a mapping to be
++	 * large (a minimum order above zero), which the port has not tested
++	 * either, so refuse them.
+ 	 */
++	BUILD_BUG_ON(MAX_CC_PAGECACHE_ORDER > CC_XA_CHUNK_SHIFT - 1);
+ 	if (sb->s_blocksize > PAGE_SIZE) {
+ 		pxt4_msg(sb, KERN_ERR, "bs(%lu) > ps(%lu) unsupported for ScaleCache",
+ 			 sb->s_blocksize, PAGE_SIZE);
+ 		return -EINVAL;
+ 	}
+-	PXT4_SB(sb)->s_max_folio_order = 0;
+ 
+ 	return 0;
+ }
+-- 
+2.25.1
+
